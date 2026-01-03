@@ -1,0 +1,727 @@
+---
+title: "Embedded Systems Case Study: IoT Environmental Monitoring"
+author: "Joachim SINYABE DANBE"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    theme: flatly
+    highlight: tango
+    code_folding: show
+  pdf_document:
+    toc: true
+    number_sections: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = FALSE,
+  warning = FALSE,
+  message = FALSE,
+  fig.width = 12,
+  fig.height = 6,
+  dpi = 300
+)
+```
+
+# Introduction
+
+This case study demonstrates the design, implementation, and analysis of an **IoT Environmental Monitoring Station** using embedded systems principles. We'll cover sensor simulation, signal processing, communication protocols, and power management.
+
+## System Overview
+
+Our embedded system consists of:
+
+- **Temperature & Humidity Sensor** (DHT22)
+- **Air Quality Sensor** (MQ-135)
+- **Light Intensity Sensor**
+- **Microcontroller** (STM32-like)
+- **LoRa Communication Module**
+- **Battery Management System**
+
+---
+
+```{r}
+
+#install.packages(c("dplyr", "lubridate", "plotly", 
+#                  "gridExtra", "signal","kableExtra"))
+
+```
+
+
+```{r libraries}
+# Load required packages
+library(lubridate)
+library(plotly)
+library(gridExtra)
+library(signal)
+library(dplyr)
+library(kableExtra)
+
+# Set theme for plots
+theme_set(theme_minimal(base_size = 12))
+
+# Color palette
+colors <- c("#d62728", "#1f77b4", "#ff7f0e", "#2ca02c", "#9467bd")
+```
+
+---
+
+# Data : Sensor
+
+## Environmental Sensors
+
+```{r sensor_simulation}
+
+SAMPLING_INTERVAL <- 300  # 5 minutes in seconds
+DAYS <- 7
+SAMPLES_PER_DAY <- (24 * 3600) / SAMPLING_INTERVAL
+TOTAL_SAMPLES <- DAYS * SAMPLES_PER_DAY
+
+# DHT22 Temperature and Humidity Sensor
+simulate_dht22 <- function(hour_of_day, base_temp = 24, base_humidity = 65) {
+  temp_variation <- 5 * sin(2 * pi * hour_of_day / 24)
+  temperature <- base_temp + temp_variation + rnorm(1, 0, 0.5)
+  
+  humidity_variation <- -3 * sin(2 * pi * hour_of_day / 24)
+  humidity <- base_humidity + humidity_variation + rnorm(1, 0, 2)
+  humidity <- pmax(pmin(humidity, 100), 0)
+  
+  return(c(temperature, humidity))
+}
+
+# MQ-135 Air Quality Sensor (CO2 equivalent)
+simulate_mq135 <- function(hour_of_day, base_ppm = 450) {
+  pollution_factor <- ifelse(hour_of_day >= 6 & hour_of_day <= 20, 1.5, 0.8)
+  ppm <- base_ppm * pollution_factor + rnorm(1, 0, 50)
+  return(max(ppm, 300))
+}
+
+# Light Intensity Sensor
+simulate_light <- function(hour_of_day) {
+  if (hour_of_day >= 6 & hour_of_day <= 18) {
+    peak_hour <- 12
+    intensity <- 50000 * exp(-((hour_of_day - peak_hour)^2) / 20)
+  } else {
+    intensity <- 10
+  }
+  intensity <- intensity + rnorm(1, 0, intensity * 0.05)
+  return(max(intensity, 0))
+}
+
+# Battery Monitor
+simulate_battery <- function(initial_capacity = 2000, consumed_mah = 0) {
+  current_capacity <- initial_capacity - consumed_mah
+  percentage <- current_capacity / initial_capacity * 100
+  voltage <- 3.0 + (1.2 * percentage / 100)
+  return(c(voltage, percentage))
+}
+
+# Generate dataset
+set.seed(123)
+start_time <- as.POSIXct("2024-01-01 00:00:00")
+
+sensor_data <- tibble(
+  sample_id = 1:TOTAL_SAMPLES,
+  timestamp = start_time + (0:(TOTAL_SAMPLES - 1)) * SAMPLING_INTERVAL,
+  hour_of_day = hour(timestamp) + minute(timestamp) / 60
+) %>%
+  rowwise() %>%
+  mutate(
+    temp_humidity = list(simulate_dht22(hour_of_day)),
+    temperature = temp_humidity[[1]],
+    humidity = temp_humidity[[2]],
+    air_quality_ppm = simulate_mq135(hour_of_day),
+    light_lux = simulate_light(hour_of_day),
+    battery_consumed = sample_id * 0.05,  # Simplified consumption
+    battery_data = list(simulate_battery(consumed_mah = battery_consumed)),
+    battery_voltage = battery_data[[1]],
+    battery_percent = battery_data[[2]]
+  ) %>%
+  select(-temp_humidity, -battery_data, -battery_consumed) %>%
+  ungroup()
+
+cat(nrow(sensor_data), "sensor readings over", DAYS, "days\n")
+cat(" Sampling interval:", SAMPLING_INTERVAL / 60, "minutes\n")
+```
+
+## Dataset Overview
+
+```{r data_overview}
+# Display first few rows
+kable(head(sensor_data, 10), 
+      caption = "First 10 Sensor Readings",
+      digits = 2) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed"),
+                full_width = FALSE)
+
+# Summary statistics
+summary_stats <- sensor_data %>%
+  select(temperature, humidity, air_quality_ppm, light_lux, battery_voltage) %>%
+  summary()
+
+print(summary_stats)
+```
+
+---
+
+# Signal Processing and Filtering
+
+Embedded systems require noise filtering for accurate measurements.
+
+## Digital Filter Implementation
+
+```{r filtering}
+# Moving Average Filter
+moving_average <- function(x, n = 5) {
+  stats::filter(x, rep(1/n, n), sides = 2)
+}
+
+# Exponential Moving Average
+ema_filter <- function(x, alpha = 0.3) {
+  result <- numeric(length(x))
+  result[1] <- x[1]
+  for (i in 2:length(x)) {
+    result[i] <- alpha * x[i] + (1 - alpha) * result[i-1]
+  }
+  return(result)
+}
+
+# Median Filter
+median_filter <- function(x, k = 5) {
+  n <- length(x)
+  result <- numeric(n)
+  for (i in 1:n) {
+    start <- max(1, i - floor(k/2))
+    end <- min(n, i + floor(k/2))
+    result[i] <- median(x[start:end])
+  }
+  return(result)
+}
+
+# Butterworth Low-Pass Filter
+butterworth_filter <- function(x, order = 2, cutoff = 0.01) {
+  bf <- butter(order, cutoff, type = "low")
+  filtered <- filtfilt(bf, x)
+  return(filtered)
+}
+
+# Apply filters to temperature data
+sensor_data <- sensor_data %>%
+  mutate(
+    temp_raw = temperature,
+    temp_ma = moving_average(temperature, n = 10),
+    temp_ema = ema_filter(temperature, alpha = 0.2),
+    temp_median = median_filter(temperature, k = 5),
+    temp_butterworth = butterworth_filter(temperature)
+  )
+
+cat("✓ Applied 4 different filtering techniques\n")
+```
+
+## Filter Comparison Visualization
+
+```{r filter_comparison, fig.height=8}
+library(tidyr)
+# Select first 24 hours for visualization
+sample_range <- 1:288
+
+filter_data <- sensor_data %>%
+  slice(sample_range) %>%
+  select(timestamp, temp_raw, temp_ma, temp_ema, temp_median, temp_butterworth) %>%
+  pivot_longer(cols = -timestamp, names_to = "filter_type", values_to = "temperature")
+
+# Calculate noise reduction
+noise_reduction <- sensor_data %>%
+  summarise(
+    MA = (1 - var(temp_ma, na.rm = TRUE) / var(temp_raw)) * 100,
+    EMA = (1 - var(temp_ema, na.rm = TRUE) / var(temp_raw)) * 100,
+    Median = (1 - var(temp_median, na.rm = TRUE) / var(temp_raw)) * 100,
+    Butterworth = (1 - var(temp_butterworth, na.rm = TRUE) / var(temp_raw)) * 100
+  )
+
+# Create comparison plots
+p1 <- ggplot(filter_data %>% filter(filter_type %in% c("temp_raw", "temp_ma")), 
+             aes(x = timestamp, y = temperature, color = filter_type)) +
+  geom_line(aes(alpha = filter_type), linewidth = 1) +
+  scale_alpha_manual(values = c(temp_raw = 0.4, temp_ma = 1)) +
+  scale_color_manual(values = c(temp_raw = "gray50", temp_ma = colors[1]),
+                     labels = c("Raw Data", "Moving Average")) +
+  labs(title = "Moving Average Filter",
+       y = "Temperature (°C)", x = NULL) +
+  theme(legend.position = "bottom", legend.title = element_blank())
+
+p2 <- ggplot(filter_data %>% filter(filter_type %in% c("temp_raw", "temp_ema")), 
+             aes(x = timestamp, y = temperature, color = filter_type)) +
+  geom_line(aes(alpha = filter_type), linewidth = 1) +
+  scale_alpha_manual(values = c(temp_raw = 0.4, temp_ema = 1)) +
+  scale_color_manual(values = c(temp_raw = "gray50", temp_ema = colors[2]),
+                     labels = c("Raw Data", "EMA (α=0.2)")) +
+  labs(title = "Exponential Moving Average",
+       y = "Temperature (°C)", x = NULL) +
+  theme(legend.position = "bottom", legend.title = element_blank())
+
+p3 <- ggplot(filter_data %>% filter(filter_type %in% c("temp_raw", "temp_median")), 
+             aes(x = timestamp, y = temperature, color = filter_type)) +
+  geom_line(aes(alpha = filter_type), linewidth = 1) +
+  scale_alpha_manual(values = c(temp_raw = 0.4, temp_median = 1)) +
+  scale_color_manual(values = c(temp_raw = "gray50", temp_median = colors[3]),
+                     labels = c("Raw Data", "Median Filter")) +
+  labs(title = "Median Filter",
+       y = "Temperature (°C)", x = "Time") +
+  theme(legend.position = "bottom", legend.title = element_blank())
+
+p4 <- ggplot(filter_data %>% filter(filter_type %in% c("temp_raw", "temp_butterworth")), 
+             aes(x = timestamp, y = temperature, color = filter_type)) +
+  geom_line(aes(alpha = filter_type), linewidth = 1) +
+  scale_alpha_manual(values = c(temp_raw = 0.4, temp_butterworth = 1)) +
+  scale_color_manual(values = c(temp_raw = "gray50", temp_butterworth = colors[4]),
+                     labels = c("Raw Data", "Butterworth LP")) +
+  labs(title = "Butterworth Low-Pass Filter",
+       y = "Temperature (°C)", x = "Time") +
+  theme(legend.position = "bottom", legend.title = element_blank())
+
+grid.arrange(p1, p2, p3, p4, ncol = 2)
+
+# Print noise reduction statistics
+cat("\nNoise Reduction Performance:\n")
+print(round(noise_reduction, 2))
+```
+
+---
+
+# Communication Protocol: LoRa Analysis
+
+## LoRa Packet Structure
+
+```{r lora_packet}
+# LoRa packet structure definition
+create_lora_packet <- function(sensor_id, temperature, humidity, air_quality, 
+                                light, battery_voltage) {
+  # Header: Sensor ID (2 bytes)
+  header_size <- 2
+  
+  # Payload encoding (9 bytes total)
+  # Temperature: 2 bytes (±50°C range, 0.1°C resolution)
+  # Humidity: 1 byte (0-100%, 0.5% resolution)
+  # Air Quality: 2 bytes (PPM)
+  # Light: 2 bytes (log scale)
+  # Battery: 2 bytes (mV)
+  payload_size <- 9
+  
+  # CRC: 2 bytes
+  crc_size <- 2
+  
+  total_size <- header_size + payload_size + crc_size
+  
+  return(list(
+    sensor_id = sensor_id,
+    header_size = header_size,
+    payload_size = payload_size,
+    crc_size = crc_size,
+    total_size = total_size
+  ))
+}
+
+# LoRa Time on Air calculation
+calculate_time_on_air <- function(payload_size, sf = 7, bw = 125, cr = 1) {
+  # Symbol duration (ms)
+  symbol_duration <- (2^sf / (bw * 1000)) * 1000
+  
+  # Preamble
+  t_preamble <- (8 + 4.25) * symbol_duration
+  
+  # Payload symbols
+  de <- 0  # Low data rate optimization disabled
+  n_payload <- 8 + max(ceiling((8 * payload_size - 4 * sf + 28 + 16) / 
+                                 (4 * (sf - 2 * de))) * (cr + 4), 0)
+  t_payload <- n_payload * symbol_duration
+  
+  return(t_preamble + t_payload)
+}
+
+# Create sample packet
+packet <- create_lora_packet(
+  sensor_id = 0x0A3F,
+  temperature = 24.5,
+  humidity = 65.0,
+  air_quality = 450,
+  light = 25000,
+  battery_voltage = 3.85
+)
+
+cat("LoRa Packet Structure:\n")
+cat("  Header:", packet$header_size, "bytes\n")
+cat("  Payload:", packet$payload_size, "bytes\n")
+cat("  CRC:", packet$crc_size, "bytes\n")
+cat("  Total:", packet$total_size, "bytes\n")
+```
+
+## LoRa Performance Analysis
+
+```{r lora_performance}
+library(purrr)
+# Analyze transmission performance at different distances
+distances <- seq(0.5, 3.0, by = 0.25)
+spreading_factors <- c(7, 9, 11)
+
+lora_analysis <- expand.grid(
+  distance_km = distances,
+  sf = spreading_factors
+) %>%
+  as_tibble() %>%
+  mutate(
+    # Path loss calculation (simplified Okumura-Hata model)
+    path_loss_db = 20 * log10(distance_km) + 20 * log10(868) - 27.55,
+    
+    # Success probability (logistic model)
+    success_probability = 1 / (1 + exp((path_loss_db - 140) / 10)),
+    
+    # Time on air
+    time_on_air_ms = map_dbl(sf, ~calculate_time_on_air(packet$total_size, sf = .x)),
+    
+    # Energy per transmission (mAh)
+    energy_per_tx = (120 * time_on_air_ms / 1000) / 3600  # 120mA during TX
+  )
+
+# Visualization
+p_success <- ggplot(lora_analysis, aes(x = distance_km, y = success_probability * 100, 
+                                        color = factor(sf), group = sf)) +
+  geom_line(linewidth = 1.5) +
+  geom_point(size = 2) +
+  scale_color_manual(values = colors[1:3], 
+                     name = "Spreading\nFactor") +
+  labs(title = "LoRa Transmission Success vs Distance",
+       x = "Distance (km)",
+       y = "Success Probability (%)") +
+  theme(legend.position = "right")
+
+p_toa <- ggplot(lora_analysis, aes(x = distance_km, y = time_on_air_ms, 
+                                    color = factor(sf), group = sf)) +
+  geom_line(linewidth = 1.5) +
+  geom_point(size = 2) +
+  scale_color_manual(values = colors[1:3], 
+                     name = "Spreading\nFactor") +
+  labs(title = "Time on Air (SF Impact)",
+       x = "Distance (km)",
+       y = "Time on Air (ms)") +
+  theme(legend.position = "right")
+
+grid.arrange(p_success, p_toa, ncol = 2)
+
+# Summary table
+lora_summary <- lora_analysis %>%
+  filter(distance_km %in% c(0.5, 1.0, 1.5, 2.0)) %>%
+  select(distance_km, sf, success_probability, time_on_air_ms, energy_per_tx)
+
+kable(lora_summary, 
+      caption = "LoRa Performance at Different Distances",
+      col.names = c("Distance (km)", "SF", "Success Prob", 
+                    "Time on Air (ms)", "Energy (mAh)"),
+      digits = c(1, 0, 3, 2, 4)) %>%
+  kable_styling(bootstrap_options = c("striped", "hover"))
+```
+
+---
+
+# Power Management Analysis
+
+Critical for battery-operated embedded systems.
+
+## Power Consumption Model
+
+```{r power_analysis}
+# Power consumption in different modes (mA)
+POWER_MODES <- list(
+  active_sensing = 50,
+  active_processing = 30,
+  lora_tx = 120,
+  lora_rx = 15,
+  sleep = 0.01
+)
+
+# Calculate duty cycle and power consumption
+calculate_power_metrics <- function(sampling_interval_sec, battery_capacity = 2000) {
+  # Time in each mode per cycle
+  time_sensing <- 2
+  time_processing <- 1
+  time_tx <- 0.5
+  time_sleep <- sampling_interval_sec - (time_sensing + time_processing + time_tx)
+  
+  total_time <- sampling_interval_sec
+  
+  # Duty cycles
+  duty_cycle <- tibble(
+    mode = c("Sensing", "Processing", "Transmission", "Sleep"),
+    time_sec = c(time_sensing, time_processing, time_tx, time_sleep),
+    percentage = (time_sec / total_time) * 100,
+    power_mA = c(POWER_MODES$active_sensing, POWER_MODES$active_processing,
+                 POWER_MODES$lora_tx, POWER_MODES$sleep)
+  )
+  
+  # Average current
+  avg_current <- sum(duty_cycle$power_mA * duty_cycle$time_sec) / total_time
+  
+  # Battery life
+  battery_life_hours <- battery_capacity / avg_current
+  battery_life_days <- battery_life_hours / 24
+  
+  return(list(
+    duty_cycle = duty_cycle,
+    avg_current_ma = avg_current,
+    battery_life_days = battery_life_days
+  ))
+}
+
+# Current configuration
+current_config <- calculate_power_metrics(SAMPLING_INTERVAL)
+
+cat("Power Analysis (5-minute sampling interval):\n")
+cat("  Average Current:", round(current_config$avg_current_ma, 3), "mA\n")
+cat("  Battery Life:", round(current_config$battery_life_days, 1), "days\n\n")
+
+# Duty cycle pie chart
+ggplot(current_config$duty_cycle, aes(x = "", y = percentage, fill = mode)) +
+  geom_bar(stat = "identity", width = 1) +
+  coord_polar("y", start = 0) +
+  geom_text(aes(label = paste0(round(percentage, 1), "%")),
+            position = position_stack(vjust = 0.5)) +
+  scale_fill_manual(values = colors) +
+  labs(title = "Duty Cycle Distribution (5-min sampling)",
+       fill = "Operating Mode") +
+  theme_void() +
+  theme(legend.position = "right")
+```
+
+## Optimization Analysis
+
+```{r power_optimization}
+# Optimize sampling interval
+intervals <- seq(60, 1800, by = 60)  # 1 to 30 minutes
+
+optimization_results <- tibble(
+  interval_sec = intervals,
+  interval_min = interval_sec / 60
+) %>%
+  rowwise() %>%
+  mutate(
+    metrics = list(calculate_power_metrics(interval_sec)),
+    avg_current_ma = metrics$avg_current_ma,
+    battery_life_days = metrics$battery_life_days,
+    samples_per_day = 86400 / interval_sec
+  ) %>%
+  select(-metrics) %>%
+  ungroup()
+
+# Visualizations
+p1 <- ggplot(optimization_results, aes(x = interval_min, y = avg_current_ma)) +
+  geom_line(color = colors[1], linewidth = 1.5) +
+  geom_point(color = colors[1], size = 2) +
+  labs(title = "Power Consumption vs Sampling Rate",
+       x = "Sampling Interval (minutes)",
+       y = "Average Current (mA)")
+
+p2 <- ggplot(optimization_results, aes(x = interval_min, y = battery_life_days)) +
+  geom_line(color = colors[3], linewidth = 1.5) +
+  geom_point(color = colors[3], size = 2) +
+  geom_hline(yintercept = 30, linetype = "dashed", color = "red", linewidth = 1) +
+  annotate("text", x = 25, y = 32, label = "30-day target", color = "red") +
+  labs(title = "Battery Life vs Sampling Rate",
+       x = "Sampling Interval (minutes)",
+       y = "Battery Life (days)")
+
+# Trade-off plot
+p3 <- ggplot(optimization_results) +
+  geom_line(aes(x = interval_min, y = battery_life_days, color = "Battery Life"), 
+            linewidth = 1.5) +
+  geom_line(aes(x = interval_min, y = samples_per_day / 10, color = "Samples/Day"), 
+            linewidth = 1.5) +
+  scale_y_continuous(
+    name = "Battery Life (days)",
+    sec.axis = sec_axis(~. * 10, name = "Samples per Day")
+  ) +
+  scale_color_manual(values = c("Battery Life" = colors[3], 
+                                  "Samples/Day" = colors[1])) +
+  labs(title = "Trade-off: Battery Life vs Data Resolution",
+       x = "Sampling Interval (minutes)",
+       color = "Metric") +
+  theme(legend.position = "bottom")
+
+grid.arrange(p1, p2, p3, ncol = 1)
+
+# Find optimal interval for 30-day operation
+optimal_interval <- optimization_results %>%
+  filter(battery_life_days >= 30) %>%
+  slice_min(interval_min, n = 1)
+
+cat("\nOptimization Results:\n")
+cat("  For 30-day operation, recommended interval:", 
+    optimal_interval$interval_min, "minutes\n")
+cat("  This provides", round(optimal_interval$samples_per_day), 
+    "samples per day\n")
+```
+
+---
+
+# Environmental Data Visualization
+
+## Multi-Parameter Dashboard
+
+```{r environmental_dashboard, fig.height=10}
+# Temperature trends
+p_temp <- ggplot(sensor_data, aes(x = timestamp, y = temp_butterworth)) +
+  geom_line(color = colors[1], linewidth = 0.8) +
+  geom_ribbon(aes(ymin = temp_butterworth - sd(temp_raw, na.rm = TRUE),
+                  ymax = temp_butterworth + sd(temp_raw, na.rm = TRUE)),
+              alpha = 0.2, fill = colors[1]) +
+  labs(title = "Temperature Monitoring (7 Days)",
+       x = NULL,
+       y = "Temperature (°C)") +
+  theme(plot.title = element_text(face = "bold"))
+
+# Humidity trends
+p_humid <- ggplot(sensor_data, aes(x = timestamp, y = humidity)) +
+  geom_line(color = colors[2], linewidth = 0.8) +
+  labs(title = "Humidity Monitoring",
+       x = NULL,
+       y = "Relative Humidity (%)") +
+  theme(plot.title = element_text(face = "bold"))
+
+# Air quality
+p_aq <- ggplot(sensor_data, aes(x = timestamp, y = air_quality_ppm)) +
+  geom_line(color = colors[3], linewidth = 0.8) +
+  geom_hline(yintercept = 1000, linetype = "dashed", color = "red", linewidth = 1) +
+  annotate("text", x = min(sensor_data$timestamp), y = 1050, 
+           label = "Warning Level", hjust = 0, color = "red") +
+  labs(title = "Air Quality Index (CO₂ equivalent)",
+       x = NULL,
+       y = "PPM") +
+  theme(plot.title = element_text(face = "bold"))
+
+# Light intensity (log scale)
+p_light <- ggplot(sensor_data, aes(x = timestamp, y = light_lux + 1)) +
+  geom_line(color = colors[4], linewidth = 0.8) +
+  scale_y_log10(labels = scales::comma) +
+  labs(title = "Light Intensity (Log Scale)",
+       x = "Time",
+       y = "Illuminance (lux)") +
+  theme(plot.title = element_text(face = "bold"))
+
+grid.arrange(p_temp, p_humid, p_aq, p_light, ncol = 1)
+```
+
+## Correlation Analysis
+
+```{r correlation_analysis}
+library(tibble)
+
+# Compute correlations
+correlation_data <- sensor_data %>%
+  select(temperature, humidity, air_quality_ppm, light_lux) %>%
+  cor(use = "complete.obs")
+
+# Correlation heatmap
+correlation_df <- as.data.frame(correlation_data) %>%
+  rownames_to_column("var1") %>%
+  pivot_longer(-var1, names_to = "var2", values_to = "correlation")
+
+ggplot(correlation_df, aes(x = var1, y = var2, fill = correlation)) +
+  geom_tile(color = "white") +
+  geom_text(aes(label = round(correlation, 2)), color = "white", size = 5) +
+  scale_fill_gradient2(low = colors[2], mid = "white", high = colors[1],
+                       midpoint = 0, limit = c(-1, 1)) +
+  labs(title = "Correlation Matrix: Environmental Parameters",
+       x = NULL, y = NULL, fill = "Correlation") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1),
+        plot.title = element_text(face = "bold", hjust = 0.5))
+
+# Print correlation summary
+cat("\nKey Correlations:\n")
+cat("  Temperature vs Humidity:", 
+    round(cor(sensor_data$temperature, sensor_data$humidity), 3), "\n")
+cat("  Temperature vs Air Quality:", 
+    round(cor(sensor_data$temperature, sensor_data$air_quality_ppm), 3), "\n")
+```
+
+---
+
+# Performance Metrics Summary
+
+```{r performance_summary}
+# System performance metrics
+performance_metrics <- tibble(
+  Metric = c(
+    "Temperature Accuracy",
+    "Humidity Accuracy",
+    "Air Quality Detection",
+    "Sampling Interval",
+    "Average Current Consumption",
+    "Battery Life (2000mAh)",
+    "LoRa Range (SF7)",
+    "LoRa Success Rate (1km)",
+    "Data Packet Size",
+    "Time on Air (SF7)"
+  ),
+  Value = c(
+    "±0.5°C",
+    "±2%",
+    "±50 PPM",
+    "5 minutes",
+    paste0(round(current_config$avg_current_ma, 2), " mA"),
+    paste0(round(current_config$battery_life_days, 1), " days"),
+    "~2 km",
+    ">95%",
+    paste0(packet$total_size, " bytes"),
+    paste0(round(calculate_time_on_air(packet$total_size)), " ms")
+  ),
+  Status = c(
+    "✓", "✓", "✓", "✓", "✓",
+    "⚠", "✓", "✓", "✓", "✓"
+  )
+)
+
+kable(performance_metrics,
+      caption = "System Performance Summary",
+      align = c("l", "r", "c")) %>%
+  kable_styling(bootstrap_options = c("striped", "hover"),
+                full_width = FALSE) %>%
+  row_spec(which(performance_metrics$Status == "⚠"), bold = TRUE, color = "orange")
+```
+
+---
+
+# Conclusions and Recommendations
+
+## Relevent point
+1. **Signal Processing**: Butterworth filter provides best noise reduction (`r round(noise_reduction$Butterworth, 1)`%) while maintaining signal characteristics
+
+2. **Communication**: LoRa SF7 offers optimal balance between range (~2km) and power consumption for urban deployments
+
+3. **Power Management**: 
+   - Current configuration achieves `r round(current_config$battery_life_days, 1)` days battery life
+   - Extending sampling interval to `r optimal_interval$interval_min` minutes enables 30-day autonomous operation
+   - Sleep mode is critical, representing `r round(current_config$duty_cycle$percentage[4], 1)`% of duty cycle
+
+4. **Data Quality**: Strong correlation between temperature and humidity (r = `r round(cor(sensor_data$temperature, sensor_data$humidity), 2)`) validates sensor calibration
+
+## Recommendations
+
+1. **Short-term Improvements**:
+   - Implement adaptive sampling based on environmental change rate
+   - Add solar panel for energy harvesting
+   - Integrate over-the-air firmware updates
+
+2. **System Optimization**:
+   - Use dynamic spreading factor based on link quality
+   - Implement data compression for payload optimization
+   - Add local data storage for network outages
+
+3. **Deployment Strategy**:
+   - Deploy sensors in mesh network topology
+   - Implement gateway redundancy
+   - Use time-division multiplexing to avoid collisions
+
+---
